@@ -1468,6 +1468,107 @@ fn pipeline_key_applies_library_rasterizer_discard() {
     assert_ne!(link(drawing, |_| {}), link(drawing, change));
 }
 
+/// Calls `f` with a baseline create info that links `libraries` and reads one color format from
+/// `formats`.
+fn with_color_formats<R>(
+    libraries: &[VkPipeline],
+    discard: VkBool32,
+    formats: *const VkFormat,
+    f: impl FnOnce(&VkGraphicsPipelineCreateInfo) -> R,
+) -> R {
+    let mut d = Desc::baseline();
+    d.rs.rasterizerDiscardEnable = discard;
+    d.with_ci(|ci| {
+        let library_ci = VkPipelineLibraryCreateInfoKHR {
+            sType: VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+            libraryCount: libraries.len() as u32,
+            pLibraries: libraries.as_ptr(),
+            ..Default::default()
+        };
+        let rendering = VkPipelineRenderingCreateInfo {
+            sType: VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            pNext: (&library_ci as *const VkPipelineLibraryCreateInfoKHR).cast(),
+            colorAttachmentCount: 1,
+            pColorAttachmentFormats: formats,
+            ..Default::default()
+        };
+        let mut ci = *ci;
+        ci.pNext = (&rendering as *const VkPipelineRenderingCreateInfo).cast();
+        f(&ci)
+    })
+}
+
+/// Static rasterizer discard, whether the create info or a linked library sets it, makes the
+/// color formats ignored.
+#[test]
+fn pipeline_key_does_not_follow_formats_under_rasterizer_discard() {
+    let dev = device();
+    let discarding = library(dev, PRE, |d| d.rs.rasterizerDiscardEnable = VK_TRUE);
+    for (libraries, discard) in [(&[][..], VK_TRUE), (&[discarding][..], VK_FALSE)] {
+        let key = |formats| {
+            with_color_formats(libraries, discard, formats, |ci| unsafe {
+                hash_graphics_pipeline_key(dev, ci, &[])
+            })
+        };
+        assert_eq!(key(dangling()), key(&VK_FORMAT_B8G8R8A8_SRGB));
+    }
+}
+
+#[test]
+fn pipeline_extraction_does_not_follow_formats_under_rasterizer_discard() {
+    let dev = device();
+    let discarding = library(dev, PRE, |d| d.rs.rasterizerDiscardEnable = VK_TRUE);
+    for (libraries, discard) in [(&[][..], VK_TRUE), (&[discarding][..], VK_FALSE)] {
+        with_color_formats(libraries, discard, dangling(), |ci| unsafe {
+            let Ok((part, _)) = extract_graphics_part_uncompiled(dev, ci, false) else {
+                panic!("extraction failed");
+            };
+            assert!(part.rasterizer_discard_enable);
+        });
+    }
+}
+
+/// A create info that only links libraries supplies no state, so its dynamic state list is
+/// ignored and the libraries' own dynamic states stand.
+#[test]
+fn pipeline_ignores_dynamic_states_of_a_link_only_create_info() {
+    let dev = device();
+    let libraries = [VI, PRE, FS, FO].map(|subset| {
+        library(dev, subset, |d| {
+            if subset == PRE {
+                d.dyn_states = vec![VK_DYNAMIC_STATE_LINE_WIDTH];
+            }
+        })
+    });
+    // The key and the dynamic states as extraction sees them.
+    let link = |flags: u32, dyn_states: &[VkDynamicState]| {
+        let mut d = Desc::baseline();
+        d.flags = flags;
+        d.libraries = libraries.to_vec();
+        d.dyn_states = dyn_states.to_vec();
+        d.with_ci(|ci| unsafe {
+            let is_library = flags == VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+            let Ok((part, _)) = extract_graphics_part_uncompiled(dev, ci, is_library) else {
+                panic!("extraction failed");
+            };
+            (
+                hash_graphics_pipeline_key(dev, ci, &[]),
+                part.dynamic_state_mask,
+            )
+        })
+    };
+    // An executable pipeline, and a library that only combines others.
+    for flags in [0, VK_PIPELINE_CREATE_LIBRARY_BIT_KHR] {
+        let plain = link(flags, &[]);
+        assert_eq!(plain.1, DYN_LINE_WIDTH);
+        assert_eq!(
+            link(flags, &[VK_DYNAMIC_STATE_VIEWPORT]),
+            plain,
+            "{flags:#x}"
+        );
+    }
+}
+
 /// Extraction merges the dynamic states of linked libraries, so the key follows them.
 #[test]
 fn pipeline_key_follows_library_dynamic_states() {

@@ -311,8 +311,11 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         }
     }
 
-    // Dynamic states always accumulate across libraries and final pipeline.
-    part.dynamic_state_mask |= own_dynamic_state_mask(ci);
+    // Dynamic states accumulate across libraries and this create info. One that only links
+    // supplies no state, so its own list cannot change what the libraries set.
+    if own_flags != 0 {
+        part.dynamic_state_mask |= own_dynamic_state_mask(ci);
+    }
 
     let mut stage_sm_handles: [Option<GenHandle>; 3] = [None; 3];
     let has_pre_rast =
@@ -587,7 +590,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
     let rast_discard_static = part.rasterizer_discard_enable
         && (part.dynamic_state_mask & DYN_RASTERIZER_DISCARD_ENABLE) == 0;
 
-    let (uses_depth_stencil, uses_color) = if has_fs || has_fo {
+    let (uses_depth_stencil, uses_color) = if !rast_discard_static && (has_fs || has_fo) {
         used_attachment_states(dev, ci, rendering, is_library, has_fo)
     } else {
         (false, false)
@@ -853,7 +856,12 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
         (own & sys::VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) != 0;
     // As in extraction, the dynamic states of linked libraries count too. A static value is left
     // out when its state is dynamic, and states the driver does not track cannot matter.
-    let effective_dyn = own_dynamic_state_mask(ci) | library_dynamic;
+    let own_dynamic = if own != 0 {
+        own_dynamic_state_mask(ci)
+    } else {
+        0
+    };
+    let effective_dyn = own_dynamic | library_dynamic;
     fnv1a_update(&mut h, &effective_dyn.to_le_bytes());
     let dynamic = |bit: u32| (effective_dyn & bit) != 0;
     // Values behind an enable count if it is on or may be set at draw time. A library cannot
@@ -1148,7 +1156,7 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
             }
         }
     }
-    let (uses_depth_stencil, uses_color) = if fragment || fragment_output {
+    let (uses_depth_stencil, uses_color) = if !discard && (fragment || fragment_output) {
         used_attachment_states(dev, ci, rendering, is_library, fragment_output)
     } else {
         (false, false)
