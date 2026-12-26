@@ -25,6 +25,54 @@ use crate::abi::{
 };
 
 #[test]
+fn compressed_wave_bias_varies_within_the_second_quad() {
+    // One BC1 block per mip, red at 4x4 and blue at 2x2.
+    let mut blocks = [0x00u8, 0xf8, 0, 0, 0, 0, 0, 0, 0x1f, 0, 0, 0, 0, 0, 0, 0];
+    let mut img = DescriptorImageBinding::default();
+    img.ptr = blocks.as_mut_ptr().cast();
+    img.size = 16;
+    img.width = 4;
+    img.height = 4;
+    img.depth = 1;
+    img.format = crate::bc::VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+    img.layout_kind = crate::abi::IMG_LAYOUT_BC;
+    img.block_w = 4;
+    img.block_h = 4;
+    img.bpp = 8;
+    img.layer_count = 1;
+    img.view_type = 1;
+    img.mip_count = 2;
+    img.mip_strides[..2].fill(8);
+    img.mip_offsets[1] = 8;
+    img.layer_stride = 16;
+
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.max_lod = 1.0;
+    let mut req = TexWaveRequest {
+        img: &img,
+        samp: &samp,
+        flags: SAMPLE_FLAG_BIAS,
+        lane_count: 8,
+        active_quad_mask: 3,
+        lod_offset: 0.0,
+        _pad0: 0,
+        _pad: [0; 8],
+        data: [[0.0; 64]; 4],
+    };
+    for base in [0, 4] {
+        req.data[0][base..base + 4].copy_from_slice(&[0.125, 0.375, 0.125, 0.375]);
+        req.data[1][base..base + 4].copy_from_slice(&[0.125, 0.125, 0.375, 0.375]);
+    }
+    let biases = [1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+    req.data[3][..8].copy_from_slice(&biases);
+    unsafe { select_wave_compressed_bc_8bit(false)(&mut req) };
+    for (lane, bias) in biases.into_iter().enumerate() {
+        assert_eq!(req.data[0][lane], 1.0 - bias, "red at lane {lane}");
+        assert_eq!(req.data[2][lane], bias, "blue at lane {lane}");
+    }
+}
+
+#[test]
 fn constant_uv_bias_respects_magnification_and_min_lod() {
     // Red 2x2 base level, blue 1x1 mip. A bias of +1 cannot turn a zero
     // footprint into minification, but minLod can still force the blue mip.
@@ -1219,4 +1267,362 @@ fn sampler_lod_bias_clamped_to_max_sampler_lod_bias() {
         out.as_mut_ptr(),
     );
     assert!(out[0] < 0.1 && out[8] > 0.9, "control mip 1: r={} b={}", out[0], out[8]);
+}
+
+#[test]
+fn truncated_backing_wave_oob_and_compressed_divergent_bias_and_nearest_mip_halfway() {
+    // 1. Nearest-mip half-integer tie-break (Vulkan §16.9.2): ceil(lod + 0.5) - 1.
+    assert_eq!(formats::nearest_mip_from_lod(0.0, 3), 0);
+    assert_eq!(formats::nearest_mip_from_lod(0.5, 3), 0);
+    assert_eq!(formats::nearest_mip_from_lod(0.5001, 3), 1);
+    assert_eq!(formats::nearest_mip_from_lod(1.5, 3), 1);
+    assert_eq!(formats::nearest_mip_from_lod(1.5001, 3), 2);
+
+    // 2. Truncated backing (non-null ptr, size == 0) in wave_simd must write robust_oob_texel
+    //    and NEVER leak pre-existing UV / junk values from the in-place TexWaveRequest buffer.
+    let dummy = [0xAAu8; 4];
+    let mut img = DescriptorImageBinding::default();
+    img.ptr = dummy.as_ptr() as *mut u8;
+    img.size = 0; // truncated backing -> wave_level_info returns None!
+    img.width = 4;
+    img.height = 4;
+    img.depth = 1;
+    img.mip_count = 3;
+    img.layer_count = 1;
+    img.view_type = 1;
+    img.format = VK_FORMAT_R8G8B8A8_UNORM;
+    img.bpp = 4;
+    img.mip_offsets[0] = 0;
+    img.mip_strides[0] = 16;
+    img.mip_offsets[1] = 64;
+    img.mip_strides[1] = 8;
+    img.mip_offsets[2] = 80;
+    img.mip_strides[2] = 4;
+
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.mag_filter = VK_FILTER_LINEAR;
+    samp.min_filter = VK_FILTER_LINEAR;
+    samp.mipmap_mode = 0; // VK_SAMPLER_MIPMAP_MODE_NEAREST
+    samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp.max_lod = 1000.0;
+
+    for (mip_linear, mode) in [(false, 0u32), (true, VK_SAMPLER_MIPMAP_MODE_LINEAR)] {
+        samp.mipmap_mode = mode;
+        let mut req = TexWaveRequest {
+            img: &img,
+            samp: &samp,
+            lane_count: 8,
+            active_quad_mask: 0b11,
+            flags: 0,
+            lod_offset: 0.0,
+            _pad0: 0,
+            _pad: [0; 8],
+            data: [[0.0; 64]; 4],
+        };
+        // Quad 0 at mip 0, Quad 1 with large derivative -> divergent mips when !mip_linear/mip_linear.
+        for l in 0..8 {
+            req.data[0][l] = if l < 4 { 0.25 } else { (l as f32) * 0.75 };
+            req.data[1][l] = 0.77;
+            req.data[2][l] = 0.99;
+            req.data[3][l] = 0.88;
+        }
+        let wave_fn = select_wave_2d_mip(false, false, mip_linear, 1);
+        unsafe { wave_fn(&mut req) };
+        let expected = formats::robust_oob_texel(&img, false);
+        for l in 0..8 {
+            let got = [req.data[0][l], req.data[1][l], req.data[2][l], req.data[3][l]];
+            assert_eq!(
+                got, expected,
+                "truncated backing leaked stale data on mip_linear={mip_linear} lane={l}: got {got:?}"
+            );
+        }
+    }
+
+    // 3. Compressed BC1 wave sampler with divergent per-lane Bias must match scalar fallback.
+    //    Mip 0 (4x4): 1 BC1 block filled with solid red (RGB565 0xF800);
+    //    Mip 1 (2x2): 1 BC1 block filled with solid blue (RGB565 0x001F).
+    let mut bc1_data = [0u8; 16];
+    // Mip 0 block (offset 0..8): c0=0xF800 (red), c1=0x0000, idx=0 (all c0)
+    bc1_data[0..2].copy_from_slice(&0xF800u16.to_le_bytes());
+    // Mip 1 block (offset 8..16): c0=0x001F (blue), c1=0x0000, idx=0 (all c0)
+    bc1_data[8..10].copy_from_slice(&0x001Fu16.to_le_bytes());
+    let mut cimg = DescriptorImageBinding::default();
+    cimg.ptr = bc1_data.as_mut_ptr();
+    cimg.size = bc1_data.len() as u64;
+    cimg.width = 4;
+    cimg.height = 4;
+    cimg.depth = 1;
+    cimg.mip_count = 2;
+    cimg.layer_count = 1;
+    cimg.view_type = 1;
+    cimg.format = crate::bc::VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+    cimg.bpp = 8;
+    cimg.block_w = 4;
+    cimg.block_h = 4;
+    cimg.layout_kind = crate::IMG_LAYOUT_BC;
+    cimg.mip_offsets[0] = 0;
+    cimg.mip_strides[0] = 8;
+    cimg.mip_offsets[1] = 8;
+    cimg.mip_strides[1] = 8;
+
+    let mut csamp = DescriptorSamplerBinding::default();
+    csamp.mag_filter = 0; // VK_FILTER_NEAREST
+    csamp.min_filter = 0; // VK_FILTER_NEAREST
+    csamp.mipmap_mode = 0; // VK_SAMPLER_MIPMAP_MODE_NEAREST
+    csamp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    csamp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    csamp.max_lod = 1000.0;
+
+    let make_req = || {
+        let mut req = TexWaveRequest {
+            img: &cimg,
+            samp: &csamp,
+            lane_count: 4,
+            active_quad_mask: 0b1,
+            flags: SAMPLE_FLAG_BIAS,
+            lod_offset: 0.0,
+            _pad0: 0,
+            _pad: [0; 8],
+            data: [[0.0; 64]; 4],
+        };
+        // Constant UV (base_lambda = -inf) or small step so base_lambda = 0.0:
+        req.data[0][0..4].copy_from_slice(&[0.25, 0.50, 0.25, 0.50]);
+        req.data[1][0..4].copy_from_slice(&[0.25, 0.25, 0.50, 0.50]);
+        // Divergent per-lane bias: lanes 0,2 -> bias -2.0 (mip 0 red), lanes 1,3 -> bias +4.0 (mip 1 blue)
+        req.data[3][0..4].copy_from_slice(&[-2.0, 4.0, -2.0, 4.0]);
+        req
+    };
+    let mut req_fast = make_req();
+    let mut req_ref = make_req();
+    unsafe {
+        quad_fast::vrooom_sample_wave_compressed_8bit::<COMPRESSED_CODEC_BC, false>(&mut req_fast);
+        quad_fast::vrooom_sample_wave_fallback(&mut req_ref);
+    }
+    for l in 0..4 {
+        for c in 0..4 {
+            assert!(
+                (req_fast.data[c][l] - req_ref.data[c][l]).abs() < 1e-5,
+                "BC1 divergent bias mismatch lane={l} ch={c}: fast={} ref={}",
+                req_fast.data[c][l],
+                req_ref.data[c][l]
+            );
+        }
+    }
+    // Sanity check lane 0 is red and lane 1 is blue.
+    assert!(req_fast.data[0][0] > 0.9 && req_fast.data[2][0] < 0.1);
+    assert!(req_fast.data[0][1] < 0.1 && req_fast.data[2][1] > 0.9);
+}
+
+#[test]
+fn wave_simd_large_inf_nan_coords_and_d24_exactness_and_oob_alpha_parity() {
+    // 1. Differential test: wave_simd (nearest & bilinear, CLAMP_TO_EDGE) vs fallback on
+    //    `±Inf`, `±2^30`, and `NaN` coords.
+    let mut rgba_tex = [0u8; 4 * 4 * 4];
+    for y in 0..4usize {
+        for x in 0..4usize {
+            let i = (y * 4 + x) * 4;
+            rgba_tex[i] = (x * 80 + 15) as u8;
+            rgba_tex[i + 1] = (y * 80 + 15) as u8;
+            rgba_tex[i + 2] = 0x99;
+            rgba_tex[i + 3] = 0xCC;
+        }
+    }
+    let mut img = DescriptorImageBinding::default();
+    img.ptr = rgba_tex.as_mut_ptr();
+    img.size = rgba_tex.len() as u64;
+    img.width = 4;
+    img.height = 4;
+    img.depth = 1;
+    img.mip_count = 1;
+    img.layer_count = 1;
+    img.view_type = 1;
+    img.format = VK_FORMAT_R8G8B8A8_UNORM;
+    img.bpp = 4;
+    img.mip_strides[0] = 16;
+
+    for linear in [false, true] {
+        let mut samp = DescriptorSamplerBinding::default();
+        samp.mag_filter = if linear { 1 } else { 0 };
+        samp.min_filter = samp.mag_filter;
+        samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        let make_req = || {
+            let mut req = TexWaveRequest {
+                img: &img,
+                samp: &samp,
+                lane_count: 8,
+                active_quad_mask: 0b11,
+                flags: 0,
+                lod_offset: 0.0,
+                _pad0: 0,
+                _pad: [0; 8],
+                data: [[0.0; 64]; 4],
+            };
+            req.data[0][0..8].copy_from_slice(&[
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                1073741824.0, // 2^30
+                -1073741824.0,
+                f32::NAN,
+                0.0,
+                1.0,
+                0.5,
+            ]);
+            req.data[1][0..8].copy_from_slice(&[
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                1073741824.0,
+                -1073741824.0,
+                0.5,
+                f32::NAN,
+                0.25,
+                0.75,
+            ]);
+            req
+        };
+        let mut req_fast = make_req();
+        let mut req_cached = make_req();
+        let mut req_ref = make_req();
+        let fast_fn = super::select_wave_2d_single(false, false, linear, 1);
+        let cached_fn = super::select_wave_cached_rgba8(false, false, linear, 1);
+        unsafe {
+            fast_fn(&mut req_fast);
+            cached_fn(&mut req_cached);
+            quad_fast::vrooom_sample_wave_fallback(&mut req_ref);
+        }
+        for l in 0..8 {
+            // `±Inf - floor(±Inf)` and `NaN` produce NaN bilinear weights in both paths;
+            // finite huge coords (`±2^30`, lanes 2 & 3) and all nearest lanes must be finite & equal!
+            let is_nonfinite_bilinear = linear && matches!(l, 0 | 1 | 4 | 5);
+            for c in 0..4 {
+                let a = req_fast.data[c][l];
+                let ac = req_cached.data[c][l];
+                let b = req_ref.data[c][l];
+                if is_nonfinite_bilinear {
+                    assert_eq!(a.is_nan(), b.is_nan(), "NaN mismatch linear={linear} lane={l} ch={c}: {a} vs {b}");
+                    assert_eq!(ac.is_nan(), b.is_nan(), "cached NaN mismatch linear={linear} lane={l} ch={c}: {ac} vs {b}");
+                } else {
+                    assert!(
+                        (a - b).abs() < 1e-4,
+                        "large/inf coord mismatch linear={linear} lane={l} ch={c}: fast={a} ref={b}"
+                    );
+                    assert!(
+                        (ac - b).abs() < 1e-4,
+                        "cached large/inf coord mismatch linear={linear} lane={l} ch={c}: cached={ac} ref={b}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Truncated backing OOB alpha: RGBA8 returns alpha=0.0, R8 returns alpha=1.0.
+    let mut trunc_rgba = img;
+    trunc_rgba.size = 0;
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    let mut req_rgba = TexWaveRequest {
+        img: &trunc_rgba,
+        samp: &samp,
+        lane_count: 4,
+        active_quad_mask: 0b1,
+        flags: 0,
+        lod_offset: 0.0,
+        _pad0: 0,
+        _pad: [0; 8],
+        data: [[0.5; 64]; 4],
+    };
+    let fast_rgba = super::select_wave_2d_single(false, false, false, 1);
+    unsafe { fast_rgba(&mut req_rgba) };
+    for l in 0..4 {
+        assert_eq!(
+            [req_rgba.data[0][l], req_rgba.data[1][l], req_rgba.data[2][l], req_rgba.data[3][l]],
+            [0.0, 0.0, 0.0, 0.0],
+            "truncated RGBA8 must return alpha=0.0"
+        );
+    }
+
+    let mut trunc_r8 = img;
+    trunc_r8.format = VK_FORMAT_R8_UNORM;
+    trunc_r8.bpp = 1;
+    trunc_r8.size = 0;
+    let mut req_r8 = TexWaveRequest {
+        img: &trunc_r8,
+        samp: &samp,
+        lane_count: 4,
+        active_quad_mask: 0b1,
+        flags: 0,
+        lod_offset: 0.0,
+        _pad0: 0,
+        _pad: [0; 8],
+        data: [[0.5; 64]; 4],
+    };
+    let fast_r8 = super::select_wave_2d_single_r8(false, false, 1);
+    unsafe { fast_r8(&mut req_r8) };
+    for l in 0..4 {
+        assert_eq!(
+            [req_r8.data[0][l], req_r8.data[1][l], req_r8.data[2][l], req_r8.data[3][l]],
+            [0.0, 0.0, 0.0, 1.0],
+            "truncated R8 must return alpha=1.0"
+        );
+    }
+
+    // 3. D24_UNORM_S8_UINT `0x00FF_FFFE` must decode to `< 1.0` (`0.99999994`), not double-round to `1.0`.
+    let mut d24_word = [0x00FF_FFFEu32; 4];
+    let mut d24_img = DescriptorImageBinding::default();
+    d24_img.ptr = d24_word.as_mut_ptr() as *mut u8;
+    d24_img.size = core::mem::size_of_val(&d24_word) as u64;
+    d24_img.width = 2;
+    d24_img.height = 2;
+    d24_img.depth = 1;
+    d24_img.mip_count = 1;
+    d24_img.layer_count = 1;
+    d24_img.view_type = 1;
+    d24_img.format = VK_FORMAT_D24_UNORM_S8_UINT;
+    d24_img.bpp = 4;
+    d24_img.mip_strides[0] = 8;
+    let mut dt = Box::new(crate::abi::DescriptorTable::default());
+    dt.images[0][0] = d24_img;
+    let x4 = [0i32; 4];
+    let y4 = [0i32; 4];
+    let e4 = [0i32; 4];
+    let mut out = [0.0f32; 16];
+    super::vrooom_image_fetch_quad(&*dt, 0, x4.as_ptr(), y4.as_ptr(), e4.as_ptr(), 0, out.as_mut_ptr());
+    let expected = ((0x00FF_FFFEu32 as f64) / 16_777_215.0) as f32;
+    assert_eq!(out[0].to_bits(), expected.to_bits(), "D24 fetch double-rounded: {}", out[0]);
+    assert!(out[0] < 1.0);
+}
+
+#[test]
+fn mip_dim_overflow_and_query_size_lod_oob() {
+    assert_eq!(mip_dim(1024, 0), 1024);
+    assert_eq!(mip_dim(1024, 31), 1);
+    assert_eq!(mip_dim(1024, 32), 1);
+    assert_eq!(mip_dim(1024, 255), 1);
+
+    let mut img = DescriptorImageBinding::default();
+    img.ptr = 0x1000 as *mut u8;
+    img.size = 4096;
+    img.width = 16;
+    img.height = 8;
+    img.depth = 1;
+    img.base_mip = 0;
+    img.mip_count = 2;
+    img.layer_count = 1;
+    img.view_type = 1; // 2D
+    let mut dt = Box::new(crate::abi::DescriptorTable::default());
+    dt.images[0][0] = img;
+
+    let mut whdl = [-1i32; 4];
+    super::vrooom_image_query_size(&*dt, 0, 0, whdl.as_mut_ptr());
+    assert_eq!(whdl[0..2], [16, 8]);
+    super::vrooom_image_query_size(&*dt, 0, 1, whdl.as_mut_ptr());
+    assert_eq!(whdl[0..2], [8, 4]);
+    super::vrooom_image_query_size(&*dt, 0, -1, whdl.as_mut_ptr());
+    assert_eq!(whdl[0..3], [0, 0, 0], "negative LOD size must return 0");
+    assert_eq!(whdl[3], 2, "mip_count slot remains intact");
+    super::vrooom_image_query_size(&*dt, 0, 2, whdl.as_mut_ptr());
+    assert_eq!(whdl[0..3], [0, 0, 0], "LOD >= mip_count size must return 0");
+    assert_eq!(whdl[3], 2, "mip_count slot remains intact");
 }

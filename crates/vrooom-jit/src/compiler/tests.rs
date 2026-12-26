@@ -1802,7 +1802,7 @@ use super::*;
         crate::runtime::register_as_range(blas_ptr as u64, blas_sz);
         unsafe {
             build_blas(blas_ptr, blas_sz, 0, &geoms);
-            finalize_as_aabb_flag(blas_ptr);
+            finalize_as_aabb_flag(blas_ptr, blas_sz);
         }
 
         let inst = VkAsInstanceRaw {
@@ -1829,7 +1829,7 @@ use super::*;
         crate::runtime::register_device_memory_range(tlas_ptr as u64, tlas_sz);
         unsafe {
             build_tlas(tlas_ptr, tlas_sz, 0, &tlas_in);
-            finalize_as_aabb_flag(tlas_ptr);
+            finalize_as_aabb_flag(tlas_ptr, tlas_sz);
         }
 
         // Shader exercises:
@@ -5765,4 +5765,610 @@ fn robustness2_null_descriptor_access() {
             out_buf.rg16f_vals,
             [[1.0, 2.0], [2.0, 3.0], [3.0, 4.0], [4.0, 1.0]]
         );
+    }
+
+    #[test]
+    fn empty_struct_return_self_continuing_loop_and_const_oob_non_ptr_local() {
+        // 1. Empty struct OpTypeStruct {} returned from helper function via OpReturnValue.
+        let mut w_empty = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 64, 0];
+        w_empty.extend(spv_inst(Op::Capability, &[1]));
+        w_empty.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w_empty.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6e69_616d, 0]));
+        w_empty.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+        w_empty.extend(spv_inst(Op::TypeVoid, &[1]));
+        w_empty.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w_empty.extend(spv_inst(Op::TypeStruct, &[3])); // empty struct {}
+        w_empty.extend(spv_inst(Op::TypeFunction, &[4, 3])); // fn() -> {}
+        w_empty.extend(spv_inst(Op::TypePointer, &[5, 7, 3])); // Function *{}
+        // Helper fn %11 returns loaded local empty struct
+        w_empty.extend(spv_inst(Op::Function, &[3, 11, 0, 4]));
+        w_empty.extend(spv_inst(Op::Label, &[12]));
+        w_empty.extend(spv_inst(Op::Variable, &[5, 13, 7]));
+        w_empty.extend(spv_inst(Op::Load, &[3, 14, 13]));
+        w_empty.extend(spv_inst(Op::ReturnValue, &[14]));
+        w_empty.extend(spv_inst(Op::FunctionEnd, &[]));
+        // main calls %11
+        w_empty.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w_empty.extend(spv_inst(Op::Label, &[20]));
+        w_empty.extend(spv_inst(Op::FunctionCall, &[3, 21, 11]));
+        w_empty.extend(spv_inst(Op::Return, &[]));
+        w_empty.extend(spv_inst(Op::FunctionEnd, &[]));
+        compile_compute_shader(&w_empty, "main").expect("empty struct OpReturnValue must compile");
+
+        // 2. Single-block self-continuing loop (OpLoopMerge %merge %hdr; OpBranchConditional %c %hdr %merge)
+        //    plus constant OOB load/store on plain non-pointer local [u32; 2].
+        //    Output SSBO: out[0] = loop sum (0+1+2+3+4 = 10), out[1] = oob_load (0),
+        //                 out[2] = arr[0] (42, uncorrupted by oob store), out[3] = arr[1] (99).
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 96, 0];
+        w.extend(spv_inst(Op::Capability, &[1]));
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6e69_616d, 0]));
+        w.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+        w.extend(spv_inst(Op::Decorate, &[13, 34, 0])); // set 0
+        w.extend(spv_inst(Op::Decorate, &[13, 33, 0])); // binding 0
+        w.extend(spv_inst(Op::Decorate, &[11, 2])); // Block
+        w.extend(spv_inst(Op::Decorate, &[14, 6, 4])); // ArrayStride 4
+        w.extend(spv_inst(Op::MemberDecorate, &[11, 0, 35, 0]));
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(spv_inst(Op::TypeBool, &[4]));
+        w.extend(spv_inst(Op::Constant, &[3, 5, 0])); // 0
+        w.extend(spv_inst(Op::Constant, &[3, 6, 1])); // 1
+        w.extend(spv_inst(Op::Constant, &[3, 7, 2])); // 2
+        w.extend(spv_inst(Op::Constant, &[3, 8, 3])); // 3
+        w.extend(spv_inst(Op::Constant, &[3, 9, 5])); // 5 (loop bound & OOB idx)
+        w.extend(spv_inst(Op::Constant, &[3, 15, 42])); // 42
+        w.extend(spv_inst(Op::Constant, &[3, 16, 99])); // 99
+        w.extend(spv_inst(Op::Constant, &[3, 17, 0xDEAD])); // OOB store poison
+        w.extend(spv_inst(Op::TypeArray, &[18, 3, 7])); // [u32; 2]
+        w.extend(spv_inst(Op::TypePointer, &[19, 7, 18])); // Function *[u32; 2]
+        w.extend(spv_inst(Op::TypePointer, &[20, 7, 3])); // Function *u32
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[14, 3]));
+        w.extend(spv_inst(Op::TypeStruct, &[11, 14]));
+        w.extend(spv_inst(Op::TypePointer, &[12, 12, 11])); // StorageBuffer *Block
+        w.extend(spv_inst(Op::TypePointer, &[21, 12, 3])); // StorageBuffer *u32
+        w.extend(spv_inst(Op::Variable, &[12, 13, 12]));
+        w.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        // %30 entry
+        w.extend(spv_inst(Op::Label, &[30]));
+        w.extend(spv_inst(Op::Variable, &[19, 31, 7])); // local arr: [u32; 2]
+        w.extend(spv_inst(Op::AccessChain, &[20, 32, 31, 5])); // &arr[0]
+        w.extend(spv_inst(Op::Store, &[32, 15])); // arr[0] = 42
+        w.extend(spv_inst(Op::AccessChain, &[20, 33, 31, 6])); // &arr[1]
+        w.extend(spv_inst(Op::Store, &[33, 16])); // arr[1] = 99
+        w.extend(spv_inst(Op::AccessChain, &[20, 34, 31, 9])); // &arr[5] (const OOB!)
+        w.extend(spv_inst(Op::Store, &[34, 17])); // OOB store -> must NOT clobber arr[0]!
+        w.extend(spv_inst(Op::Load, &[3, 35, 34])); // OOB load -> must return 0!
+        w.extend(spv_inst(Op::Branch, &[40]));
+        // %40 single-block self-continuing loop: sum += i; i += 1; if i < 5 goto %40 else %50
+        w.extend(spv_inst(Op::Label, &[40]));
+        w.extend(spv_inst(Op::Phi, &[3, 41, 5, 30, 44, 40])); // i
+        w.extend(spv_inst(Op::Phi, &[3, 42, 5, 30, 43, 40])); // sum
+        w.extend(spv_inst(Op::IAdd, &[3, 43, 42, 41])); // sum' = sum + i
+        w.extend(spv_inst(Op::IAdd, &[3, 44, 41, 6])); // i' = i + 1
+        w.extend(spv_inst(Op::ULessThan, &[4, 45, 44, 9])); // i' < 5
+        w.extend(spv_inst(Op::LoopMerge, &[50, 40, 0]));
+        w.extend(spv_inst(Op::BranchConditional, &[45, 40, 50]));
+        // %50 merge
+        w.extend(spv_inst(Op::Label, &[50]));
+        w.extend(spv_inst(Op::Load, &[3, 51, 32])); // arr[0]
+        w.extend(spv_inst(Op::Load, &[3, 52, 33])); // arr[1]
+        w.extend(spv_inst(Op::AccessChain, &[21, 53, 13, 5, 5]));
+        w.extend(spv_inst(Op::Store, &[53, 43])); // out[0] = sum (10)
+        w.extend(spv_inst(Op::AccessChain, &[21, 54, 13, 5, 6]));
+        w.extend(spv_inst(Op::Store, &[54, 35])); // out[1] = oob_load (0)
+        w.extend(spv_inst(Op::AccessChain, &[21, 55, 13, 5, 7]));
+        w.extend(spv_inst(Op::Store, &[55, 51])); // out[2] = arr[0] (42)
+        w.extend(spv_inst(Op::AccessChain, &[21, 56, 13, 5, 8]));
+        w.extend(spv_inst(Op::Store, &[56, 52])); // out[3] = arr[1] (99)
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs = compile_compute_shader(&w, "main")
+            .expect("self-continuing loop and const OOB non-ptr local must compile");
+        let mut out = [0xFFFF_FFFFu32; 4];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            exec_mask: 0xF,
+            local_size: [4, 1, 1],
+            num_workgroups: [1, 1, 1],
+            descriptors: &*desc,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(out, [10, 0, 42, 99]);
+    }
+
+    #[test]
+    fn pointer_returning_helper_survives_caller_control_barrier() {
+        // A helper function returning a VariablePointers StorageBuffer pointer
+        // followed by OpControlBarrier in the caller must allocate caller-scoped spillable
+        // variables via define_raw_addr_ptr (never reuse truncated callee return slot vars).
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 96, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::Capability, &[4441])); // VariablePointersStorageBuffer
+        w.extend(spv_inst(Op::Capability, &[4442])); // VariablePointers
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6e69_616d, 0]));
+        w.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+        w.extend(spv_inst(Op::Decorate, &[13, 34, 0])); // set 0
+        w.extend(spv_inst(Op::Decorate, &[13, 33, 0])); // binding 0
+        w.extend(spv_inst(Op::Decorate, &[11, 2])); // Block
+        w.extend(spv_inst(Op::Decorate, &[14, 6, 4])); // ArrayStride 4
+        w.extend(spv_inst(Op::Decorate, &[15, 6, 4])); // ArrayStride 4 on ptr
+        w.extend(spv_inst(Op::MemberDecorate, &[11, 0, 35, 0]));
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(spv_inst(Op::Constant, &[3, 5, 0])); // 0
+        w.extend(spv_inst(Op::Constant, &[3, 6, 1])); // 1
+        w.extend(spv_inst(Op::Constant, &[3, 7, 2])); // Workgroup scope (2)
+        w.extend(spv_inst(Op::Constant, &[3, 8, 264])); // WorkgroupMemory | AcquireRelease
+        w.extend(spv_inst(Op::Constant, &[3, 9, 0x1234_5678]));
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[14, 3]));
+        w.extend(spv_inst(Op::TypeStruct, &[11, 14]));
+        w.extend(spv_inst(Op::TypePointer, &[12, 12, 11])); // StorageBuffer *Block
+        w.extend(spv_inst(Op::TypePointer, &[15, 12, 3])); // StorageBuffer *u32
+        w.extend(spv_inst(Op::TypeFunction, &[16, 15])); // fn() -> StorageBuffer *u32
+        w.extend(spv_inst(Op::Variable, &[12, 13, 12]));
+        // Helper %20: returns &buf.data[1] (no barrier inside helper!)
+        w.extend(spv_inst(Op::Function, &[15, 20, 0, 16]));
+        w.extend(spv_inst(Op::Label, &[21]));
+        w.extend(spv_inst(Op::AccessChain, &[15, 22, 13, 5, 6]));
+        w.extend(spv_inst(Op::ReturnValue, &[22]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+        // main %10: p = call %20(); OpControlBarrier; *p = 0x1234_5678;
+        w.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[30]));
+        w.extend(spv_inst(Op::FunctionCall, &[15, 31, 20]));
+        w.extend(spv_inst(Op::ControlBarrier, &[7, 7, 8]));
+        w.extend(spv_inst(Op::Store, &[31, 9]));
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs = compile_compute_shader(&w, "main")
+            .expect("pointer-returning helper across caller ControlBarrier must compile");
+        assert!(cs.has_control_barrier && cs.spill_frame_bytes > 0);
+        let mut out = [0u32; 4];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out) as u64,
+        };
+        let mut spill = vec![0u8; cs.spill_frame_bytes];
+        let mut lds = vec![0u8; 64];
+        let mut phase = 0u32;
+        for _ in 0..8 {
+            let mut ctx = ComputeWaveContext {
+                wave_width: 4,
+                local_linear_base: 0,
+                exec_mask: 0xF,
+                workgroup_id: [0, 0, 0],
+                _pad0: 0,
+                num_workgroups: [1, 1, 1],
+                _pad1: 0,
+                local_size: [4, 1, 1],
+                _pad2: 0,
+                descriptors: &*desc,
+                push_constants: core::ptr::null(),
+                push_constants_size: 0,
+                resume_phase: phase,
+                workgroup_mem: lds.as_mut_ptr(),
+                workgroup_mem_size: lds.len() as u32,
+                spill_stride: cs.spill_frame_bytes as u32,
+                spill_ptr: spill.as_mut_ptr(),
+                sg_scratch_write: core::ptr::null_mut(),
+                sg_scratch_read: core::ptr::null(),
+            };
+            phase = unsafe { (cs.entry_fn)(&mut ctx) };
+            if phase == 0 {
+                break;
+            }
+        }
+        assert_eq!(phase, 0);
+        assert_eq!(out[1], 0x1234_5678, "returned pointer corrupted across barrier");
+    }
+
+    #[test]
+    fn jit_buffer_offset_overflow_and_negative_index_and_vec4_tail_oob() {
+        // Compute shader reading `src[idx]` for 4 lanes:
+        // lane 0: idx = 0x4000_0000u32 (stride 4 -> 32-bit mul overflow, must NOT wrap to 0!)
+        // lane 1: idx = -1i32 (signed negative -> must NOT wrap or read on huge buffer!)
+        // lane 2: valid idx = 0 (must read canary 0xCAFE_BABE)
+        // lane 3: idx = 0x3FFF_FFFFu32 (byte_off = 0xFFFF_FFFC, vec4 load must NOT wrap elements 1..3 to 0!)
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 110, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6E69_616D, 0, 20])); // GLCompute %10 "main" %20
+        w.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+        w.extend(spv_inst(Op::Decorate, &[20, 11, 27])); // BuiltIn LocalInvocationId
+        // SSBO 0: { u32 data[]; }
+        w.extend(spv_inst(Op::Decorate, &[30, 6, 4])); // ArrayStride 4
+        w.extend(spv_inst(Op::MemberDecorate, &[31, 0, 35, 0]));
+        w.extend(spv_inst(Op::Decorate, &[31, 2])); // Block
+        w.extend(spv_inst(Op::Decorate, &[33, 34, 0])); // DescriptorSet 0
+        w.extend(spv_inst(Op::Decorate, &[33, 33, 0])); // Binding 0
+        // SSBO 1: { vec4<u32> v4[]; } with stride 4 (so idx=0x3FFF_FFFF -> byte_off=0xFFFF_FFFC)
+        w.extend(spv_inst(Op::Decorate, &[40, 6, 4])); // ArrayStride 4
+        w.extend(spv_inst(Op::MemberDecorate, &[41, 0, 35, 0]));
+        w.extend(spv_inst(Op::Decorate, &[41, 2])); // Block
+        w.extend(spv_inst(Op::Decorate, &[43, 34, 0]));
+        w.extend(spv_inst(Op::Decorate, &[43, 33, 1])); // Binding 1
+        // SSBO 2: { u32 out[]; }
+        w.extend(spv_inst(Op::Decorate, &[53, 34, 0]));
+        w.extend(spv_inst(Op::Decorate, &[53, 33, 2])); // Binding 2
+
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(spv_inst(Op::TypeInt, &[4, 32, 1])); // i32
+        w.extend(spv_inst(Op::TypeVector, &[5, 3, 3])); // uvec3
+        w.extend(spv_inst(Op::TypePointer, &[6, 1, 5])); // Input *uvec3
+        w.extend(spv_inst(Op::Variable, &[6, 20, 1])); // LocalInvocationId
+        w.extend(spv_inst(Op::TypeVector, &[7, 3, 4])); // uvec4
+
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[30, 3]));
+        w.extend(spv_inst(Op::TypeStruct, &[31, 30]));
+        w.extend(spv_inst(Op::TypePointer, &[32, 12, 31]));
+        w.extend(spv_inst(Op::Variable, &[32, 33, 12])); // src u32[]
+        w.extend(spv_inst(Op::TypePointer, &[34, 12, 3])); // StorageBuffer *u32
+
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[40, 7]));
+        w.extend(spv_inst(Op::TypeStruct, &[41, 40]));
+        w.extend(spv_inst(Op::TypePointer, &[42, 12, 41]));
+        w.extend(spv_inst(Op::Variable, &[42, 43, 12])); // src2 uvec4[]
+        w.extend(spv_inst(Op::TypePointer, &[44, 12, 7])); // StorageBuffer *uvec4
+
+        w.extend(spv_inst(Op::Variable, &[32, 53, 12])); // out u32[]
+
+        w.extend(spv_inst(Op::Constant, &[3, 60, 0])); // 0u
+        w.extend(spv_inst(Op::Constant, &[3, 61, 0x4000_0000])); // 2^30 (wraps *4 to 0!)
+        w.extend(spv_inst(Op::Constant, &[4, 62, 0xFFFF_FFFF])); // -1i
+        w.extend(spv_inst(Op::Constant, &[3, 63, 0x3FFF_FFFF])); // *4 = 0xFFFF_FFFC
+        w.extend(spv_inst(Op::Constant, &[3, 64, 1]));
+        w.extend(spv_inst(Op::Constant, &[3, 65, 2]));
+        w.extend(spv_inst(Op::Constant, &[3, 66, 3]));
+        w.extend(spv_inst(Op::Constant, &[3, 67, 4]));
+        w.extend(spv_inst(Op::Constant, &[3, 68, 5]));
+        w.extend(spv_inst(Op::Constant, &[3, 69, 6]));
+        w.extend(spv_inst(Op::Constant, &[3, 70, 7]));
+
+        w.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[80]));
+        // Dynamic idx = lid.x + 0x4000_0000 -> forces non-constant AccessChain!
+        w.extend(spv_inst(Op::Load, &[5, 81, 20]));
+        w.extend(spv_inst(Op::CompositeExtract, &[3, 82, 81, 0])); // lid.x (0..3)
+        w.extend(spv_inst(Op::IAdd, &[3, 83, 82, 61])); // lid.x + 0x4000_0000
+        w.extend(spv_inst(Op::AccessChain, &[34, 84, 33, 60, 83]));
+        w.extend(spv_inst(Op::Load, &[3, 85, 84])); // must be 0!
+        // Signed dynamic negative idx = (i32)lid.x + (-1i32) -> lane 0 is -1i32 (must be 0!), lane 1 is 0 (canary!)
+        w.extend(spv_inst(Op::Bitcast, &[4, 86, 82]));
+        w.extend(spv_inst(Op::IAdd, &[4, 87, 86, 62]));
+        w.extend(spv_inst(Op::AccessChain, &[34, 88, 33, 60, 87]));
+        w.extend(spv_inst(Op::Load, &[3, 89, 88]));
+        // Dynamic uvec4 load at byte_off = (0x3FFF_FFFF + lid.x)*4 -> lane 0 is 0xFFFF_FFFC
+        w.extend(spv_inst(Op::IAdd, &[3, 90, 82, 63]));
+        w.extend(spv_inst(Op::AccessChain, &[44, 91, 43, 60, 90]));
+        w.extend(spv_inst(Op::Load, &[7, 92, 91]));
+        w.extend(spv_inst(Op::CompositeExtract, &[3, 93, 92, 1])); // element 1 (would wrap to 0!)
+        // Store results from lane 0 & 1 into out[lid.x] and out[lid.x + 4]
+        w.extend(spv_inst(Op::AccessChain, &[34, 94, 53, 60, 82]));
+        w.extend(spv_inst(Op::Store, &[94, 85])); // out[0..4] = mul-overflow reads (all 0)
+        w.extend(spv_inst(Op::IAdd, &[3, 95, 82, 67]));
+        w.extend(spv_inst(Op::AccessChain, &[34, 96, 53, 60, 95]));
+        w.extend(spv_inst(Op::Store, &[96, 89])); // out[4]=neg(-1)->0, out[5]=idx0->canary
+        w.extend(spv_inst(Op::IAdd, &[3, 97, 82, 67]));
+        w.extend(spv_inst(Op::IAdd, &[3, 98, 97, 67])); // lid.x + 8
+        w.extend(spv_inst(Op::AccessChain, &[34, 99, 53, 60, 98]));
+        w.extend(spv_inst(Op::Store, &[99, 93])); // out[8]=vec4.y at 0xFFFF_FFFC -> must be 0!
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs = compile_compute_shader(&w, "main").expect("compile");
+        let mut src = [0xCAFE_BABEu32, 0x1111_2222, 0x3333_4444, 0x5555_6666];
+        let mut out = [0xDEAD_BEEFu32; 12];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: src.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&src) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: src.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&src) as u64,
+        };
+        desc.buffers[0][2] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 0xF,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: [4, 1, 1],
+            _pad2: 0,
+            descriptors: &*desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: 0,
+            workgroup_mem: core::ptr::null_mut(),
+            workgroup_mem_size: 0,
+            spill_stride: 0,
+            spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(out[0], 0, "0x4000_0000 * 4 wrapped back to offset 0!");
+        assert_eq!(out[4], 0, "signed negative index -1 must return robust 0!");
+        assert_eq!(out[5], 0xCAFE_BABE, "valid index 0 must read canary");
+        assert_eq!(out[8], 0, "vec4 at 0xFFFF_FFFC wrapped element 1 back to offset 0!");
+    }
+
+    #[test]
+    fn narrow_subgroup_fmin_and_fadd_inactive_nan_neg_zero_parity() {
+        // Compute shader with active mask = only lane 1 (0b0010):
+        // lane 1 passes `NaN` to GroupNonUniformFMin(Reduce) -> must return NaN (NOT +Inf!)
+        // lane 1 passes `-0.0` to GroupNonUniformFAdd(Reduce) -> must return -0.0 (NOT +0.0!)
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 80, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::Capability, &[61])); // GroupNonUniform
+        w.extend(spv_inst(Op::Capability, &[63])); // GroupNonUniformArithmetic
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6E69_616D, 0, 20]));
+        w.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+        w.extend(spv_inst(Op::Decorate, &[20, 11, 27])); // LocalInvocationId
+        w.extend(spv_inst(Op::Decorate, &[30, 6, 4]));
+        w.extend(spv_inst(Op::MemberDecorate, &[31, 0, 35, 0]));
+        w.extend(spv_inst(Op::Decorate, &[31, 2]));
+        w.extend(spv_inst(Op::Decorate, &[33, 34, 0]));
+        w.extend(spv_inst(Op::Decorate, &[33, 33, 0]));
+
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(spv_inst(Op::TypeFloat, &[4, 32])); // f32
+        w.extend(spv_inst(Op::TypeBool, &[5]));
+        w.extend(spv_inst(Op::TypeVector, &[6, 3, 3])); // uvec3
+        w.extend(spv_inst(Op::TypePointer, &[7, 1, 6]));
+        w.extend(spv_inst(Op::Variable, &[7, 20, 1]));
+
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[30, 3]));
+        w.extend(spv_inst(Op::TypeStruct, &[31, 30]));
+        w.extend(spv_inst(Op::TypePointer, &[32, 12, 31]));
+        w.extend(spv_inst(Op::Variable, &[32, 33, 12]));
+        w.extend(spv_inst(Op::TypePointer, &[34, 12, 3]));
+
+        w.extend(spv_inst(Op::Constant, &[3, 40, 0])); // 0u
+        w.extend(spv_inst(Op::Constant, &[3, 41, 1])); // 1u
+        w.extend(spv_inst(Op::Constant, &[3, 42, 3])); // Scope::Subgroup = 3
+        w.extend(spv_inst(Op::Constant, &[4, 43, 0x7FC0_0000])); // qNaN
+        w.extend(spv_inst(Op::Constant, &[4, 44, 0x8000_0000])); // -0.0f
+
+        w.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[50]));
+        w.extend(spv_inst(Op::Load, &[6, 51, 20]));
+        w.extend(spv_inst(Op::CompositeExtract, &[3, 52, 51, 0])); // lid.x
+        w.extend(spv_inst(Op::IEqual, &[5, 53, 52, 41])); // lid.x == 1
+        w.extend(spv_inst(Op::SelectionMerge, &[55, 0]));
+        w.extend(spv_inst(Op::BranchConditional, &[53, 54, 55]));
+        w.extend(spv_inst(Op::Label, &[54]));
+        // Only lane 1 is active here!
+        w.extend(spv_inst(Op::GroupNonUniformFMin, &[4, 60, 42, 0, 43])); // Reduce(NaN)
+        w.extend(spv_inst(Op::GroupNonUniformFAdd, &[4, 61, 42, 0, 44])); // Reduce(-0.0)
+        w.extend(spv_inst(Op::Bitcast, &[3, 62, 60]));
+        w.extend(spv_inst(Op::Bitcast, &[3, 63, 61]));
+        w.extend(spv_inst(Op::AccessChain, &[34, 64, 33, 40, 40]));
+        w.extend(spv_inst(Op::Store, &[64, 62]));
+        w.extend(spv_inst(Op::AccessChain, &[34, 65, 33, 40, 41]));
+        w.extend(spv_inst(Op::Store, &[65, 63]));
+        w.extend(spv_inst(Op::Branch, &[55]));
+        w.extend(spv_inst(Op::Label, &[55]));
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        // Compile for both narrow (subgroup_size=4) and wide (subgroup_size=8) and verify parity!
+        let cs_narrow = compile_compute_shader(&w, "main").expect("compile narrow");
+        let mut out_narrow = [0u32; 4];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: out_narrow.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out_narrow) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 0xF,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: [4, 1, 1],
+            _pad2: 0,
+            descriptors: &*desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: 0,
+            workgroup_mem: core::ptr::null_mut(),
+            workgroup_mem_size: 0,
+            spill_stride: 0,
+            spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
+        };
+        unsafe { (cs_narrow.entry_fn)(&mut ctx) };
+        assert!(
+            f32::from_bits(out_narrow[0]).is_nan(),
+            "narrow FMin(NaN) with inactive lanes must return NaN, got 0x{:08x} ({})",
+            out_narrow[0],
+            f32::from_bits(out_narrow[0])
+        );
+        assert_eq!(
+            out_narrow[1], 0x8000_0000,
+            "narrow FAdd(-0.0) with inactive lanes must preserve -0.0, got 0x{:08x}",
+            out_narrow[1]
+        );
+    }
+
+    #[test]
+    fn local_u64vec2_access_chain_and_inline_query_size_lod_oob() {
+        // 1. Function-local u64vec2 OpAccessChain must advance by 4 I64 lane slots per component,
+        //    so writing index 1 never aliases onto lane 1 of index 0.
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 64, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::Capability, &[11])); // Int64
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w.extend(spv_inst(Op::EntryPoint, &[5, 20, 0x6e69_616d, 0]));
+        w.extend(spv_inst(Op::ExecutionMode, &[20, 17, 4, 1, 1]));
+        w.extend(spv_inst(Op::Decorate, &[12, 6, 8])); // ArrayStride 8
+        w.extend(spv_inst(Op::Decorate, &[13, 2])); // Block
+        w.extend(spv_inst(Op::MemberDecorate, &[13, 0, 35, 0])); // Offset 0
+        w.extend(spv_inst(Op::Decorate, &[16, 34, 0])); // set 0
+        w.extend(spv_inst(Op::Decorate, &[16, 33, 0])); // binding 0
+
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(spv_inst(Op::TypeInt, &[4, 64, 0])); // u64
+        w.extend(spv_inst(Op::TypeVector, &[5, 4, 2])); // u64vec2
+        w.extend(spv_inst(Op::TypePointer, &[6, 7, 5])); // Function *u64vec2
+        w.extend(spv_inst(Op::TypePointer, &[7, 7, 4])); // Function *u64
+        w.extend(spv_inst(Op::Constant, &[3, 8, 0]));
+        w.extend(spv_inst(Op::Constant, &[3, 9, 1]));
+        let val_a: u64 = 0x1122_3344_5566_7788;
+        let val_b: u64 = 0xAABB_CCDD_EEFF_0011;
+        w.extend(spv_inst(Op::Constant, &[4, 10, val_a as u32, (val_a >> 32) as u32]));
+        w.extend(spv_inst(Op::Constant, &[4, 11, val_b as u32, (val_b >> 32) as u32]));
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[12, 4]));
+        w.extend(spv_inst(Op::TypeStruct, &[13, 12]));
+        w.extend(spv_inst(Op::TypePointer, &[14, 12, 13])); // StorageBuffer
+        w.extend(spv_inst(Op::TypePointer, &[15, 12, 4]));
+        w.extend(spv_inst(Op::Variable, &[14, 16, 12]));
+
+        w.extend(spv_inst(Op::Function, &[1, 20, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[21]));
+        w.extend(spv_inst(Op::Variable, &[6, 22, 7])); // local u64vec2
+        w.extend(spv_inst(Op::AccessChain, &[7, 23, 22, 8]));
+        w.extend(spv_inst(Op::Store, &[23, 10]));
+        w.extend(spv_inst(Op::AccessChain, &[7, 24, 22, 9]));
+        w.extend(spv_inst(Op::Store, &[24, 11]));
+        w.extend(spv_inst(Op::Load, &[4, 25, 23]));
+        w.extend(spv_inst(Op::Load, &[4, 26, 24]));
+        w.extend(spv_inst(Op::AccessChain, &[15, 27, 16, 8, 8]));
+        w.extend(spv_inst(Op::Store, &[27, 25]));
+        w.extend(spv_inst(Op::AccessChain, &[15, 28, 16, 8, 9]));
+        w.extend(spv_inst(Op::Store, &[28, 26]));
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs = compile_compute_shader(&w, "main").unwrap();
+        let mut out = [0u64; 2];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            exec_mask: 0b1111,
+            num_workgroups: [1, 1, 1],
+            local_size: [4, 1, 1],
+            descriptors: &*desc,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(out, [val_a, val_b], "u64vec2 local indexing aliased component slots");
+
+        // 2. Inline OpImageQuerySizeLod must return 0 for negative and OOB LODs.
+        let mut q = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 80, 0];
+        q.extend(spv_inst(Op::Capability, &[1])); // Shader
+        q.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        q.extend(spv_inst(Op::EntryPoint, &[5, 40, 0x6e69_616d, 0]));
+        q.extend(spv_inst(Op::ExecutionMode, &[40, 17, 4, 1, 1]));
+        q.extend(spv_inst(Op::Decorate, &[12, 6, 4])); // ArrayStride 4
+        q.extend(spv_inst(Op::Decorate, &[13, 2])); // Block
+        q.extend(spv_inst(Op::MemberDecorate, &[13, 0, 35, 0]));
+        q.extend(spv_inst(Op::Decorate, &[16, 34, 0])); // set 0
+        q.extend(spv_inst(Op::Decorate, &[16, 33, 0])); // binding 0
+        q.extend(spv_inst(Op::Decorate, &[22, 34, 0])); // set 0
+        q.extend(spv_inst(Op::Decorate, &[22, 33, 1])); // binding 1
+
+        q.extend(spv_inst(Op::TypeVoid, &[1]));
+        q.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        q.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        q.extend(spv_inst(Op::TypeInt, &[4, 32, 1])); // i32
+        q.extend(spv_inst(Op::TypeFloat, &[5, 32]));
+        q.extend(spv_inst(Op::TypeVector, &[6, 3, 2])); // uvec2
+        q.extend(spv_inst(Op::Constant, &[3, 7, 0]));
+        q.extend(spv_inst(Op::Constant, &[3, 8, 1]));
+        q.extend(spv_inst(Op::Constant, &[3, 9, 2]));
+        q.extend(spv_inst(Op::Constant, &[3, 10, 3]));
+        q.extend(spv_inst(Op::Constant, &[4, 11, (-1i32) as u32]));
+        q.extend(spv_inst(Op::TypeRuntimeArray, &[12, 3]));
+        q.extend(spv_inst(Op::TypeStruct, &[13, 12]));
+        q.extend(spv_inst(Op::TypePointer, &[14, 12, 13]));
+        q.extend(spv_inst(Op::TypePointer, &[15, 12, 3]));
+        q.extend(spv_inst(Op::Variable, &[14, 16, 12]));
+        // 2D sampled image
+        q.extend(spv_inst(Op::TypeImage, &[20, 5, 1, 0, 0, 0, 1, 0]));
+        q.extend(spv_inst(Op::TypePointer, &[21, 0, 20])); // UniformConstant
+        q.extend(spv_inst(Op::Variable, &[21, 22, 0]));
+        q.extend(spv_inst(Op::Constant, &[4, 23, 0]));
+        q.extend(spv_inst(Op::Constant, &[4, 24, 2])); // OOB for 2-mip image
+
+        q.extend(spv_inst(Op::Function, &[1, 40, 0, 2]));
+        q.extend(spv_inst(Op::Label, &[41]));
+        q.extend(spv_inst(Op::Load, &[20, 42, 22]));
+        q.extend(spv_inst(Op::ImageQuerySizeLod, &[6, 43, 42, 23])); // lod 0 -> (16, 8)
+        q.extend(spv_inst(Op::ImageQuerySizeLod, &[6, 44, 42, 11])); // lod -1 -> (0, 0)
+        q.extend(spv_inst(Op::ImageQuerySizeLod, &[6, 45, 42, 24])); // lod 2 -> (0, 0)
+        q.extend(spv_inst(Op::CompositeExtract, &[3, 46, 43, 0]));
+        q.extend(spv_inst(Op::CompositeExtract, &[3, 47, 43, 1]));
+        q.extend(spv_inst(Op::CompositeExtract, &[3, 48, 44, 0]));
+        q.extend(spv_inst(Op::CompositeExtract, &[3, 49, 45, 0]));
+        for (idx_id, val_id, ptr_id) in [(7, 46, 50), (8, 47, 51), (9, 48, 52), (10, 49, 53)] {
+            q.extend(spv_inst(Op::AccessChain, &[15, ptr_id, 16, 7, idx_id]));
+            q.extend(spv_inst(Op::Store, &[ptr_id, val_id]));
+        }
+        q.extend(spv_inst(Op::Return, &[]));
+        q.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let qcs = compile_compute_shader(&q, "main").unwrap();
+        let mut qout = [99u32; 4];
+        let mut qdesc = Box::new(DescriptorTable::default());
+        qdesc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: qout.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&qout) as u64,
+        };
+        qdesc.images[0][1] = DescriptorImageBinding {
+            ptr: 0x1000 as *mut u8,
+            size: 4096,
+            width: 16,
+            height: 8,
+            depth: 1,
+            base_mip: 0,
+            mip_count: 2,
+            layer_count: 1,
+            view_type: 1,
+            ..Default::default()
+        };
+        let mut qctx = ComputeWaveContext {
+            wave_width: 4,
+            exec_mask: 0b1,
+            num_workgroups: [1, 1, 1],
+            local_size: [4, 1, 1],
+            descriptors: &*qdesc,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { (qcs.entry_fn)(&mut qctx) };
+        assert_eq!(qout, [16, 8, 0, 0], "inline OpImageQuerySizeLod OOB must return 0");
     }

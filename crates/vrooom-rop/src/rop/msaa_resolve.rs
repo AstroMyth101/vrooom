@@ -152,17 +152,17 @@ pub(super) unsafe fn apply_rop_word_32(
         sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32 => match mode {
             MODE_ALPHA_OVER | MODE_ALPHA_OVER_SAME | MODE_ALPHA_OVER_RGB => {
                 let prev = *dst_word;
-                let sa = src[3].clamp(0.0, 1.0);
+                let sa = src[3].max(0.0).min(1.0);
                 let inv_sa = 1.0 - sa;
-                let sr = src[0].clamp(0.0, 1.0);
-                let sg = src[1].clamp(0.0, 1.0);
-                let sb = src[2].clamp(0.0, 1.0);
+                let sr = src[0].max(0.0).min(1.0);
+                let sg = src[1].max(0.0).min(1.0);
+                let sb = src[2].max(0.0).min(1.0);
                 let dr = (prev & 0x3FF) as f32 * (1.0 / 1023.0);
                 let dg = ((prev >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let db = ((prev >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
-                let ri = ((sr * sa + dr * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let gi = ((sg * sa + dg * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let bi = ((sb * sa + db * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
+                let ri = ((sr * sa + dr * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                let gi = ((sg * sa + dg * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                let bi = ((sb * sa + db * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
                 let ai_bits = if mode == MODE_ALPHA_OVER_RGB {
                     prev & 0xC000_0000
                 } else {
@@ -172,43 +172,43 @@ pub(super) unsafe fn apply_rop_word_32(
                     } else {
                         sa * sa + da * inv_sa
                     };
-                    (((oa.clamp(0.0, 1.0) * 3.0 + 0.5) as u32) & 3) << 30
+                    (((oa.max(0.0).min(1.0) * 3.0 + 0.5) as u32) & 3) << 30
                 };
                 *dst_word = ri | (gi << 10) | (bi << 20) | ai_bits;
                 return;
             }
             MODE_PREMUL_OVER => {
                 let prev = *dst_word;
-                let sa = src[3].clamp(0.0, 1.0);
+                let sa = src[3].max(0.0).min(1.0);
                 let inv_sa = 1.0 - sa;
-                let sr = src[0].clamp(0.0, 1.0);
-                let sg = src[1].clamp(0.0, 1.0);
-                let sb = src[2].clamp(0.0, 1.0);
+                let sr = src[0].max(0.0).min(1.0);
+                let sg = src[1].max(0.0).min(1.0);
+                let sb = src[2].max(0.0).min(1.0);
                 let dr = (prev & 0x3FF) as f32 * (1.0 / 1023.0);
                 let dg = ((prev >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let db = ((prev >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let da = (prev >> 30) as f32 * (1.0 / 3.0);
-                let ri = ((sr + dr * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let gi = ((sg + dg * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let bi = ((sb + db * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let ai = (((sa + da * inv_sa).clamp(0.0, 1.0) * 3.0 + 0.5) as u32) & 3;
+                let ri = ((sr + dr * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                let gi = ((sg + dg * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                let bi = ((sb + db * inv_sa).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                let ai = (((sa + da * inv_sa).max(0.0).min(1.0) * 3.0 + 0.5) as u32) & 3;
                 *dst_word = ri | (gi << 10) | (bi << 20) | (ai << 30);
                 return;
             }
             MODE_ADDITIVE => {
                 let prev = *dst_word;
-                let sr = src[0].clamp(0.0, 1.0);
-                let sg = src[1].clamp(0.0, 1.0);
-                let sb = src[2].clamp(0.0, 1.0);
-                let sa = src[3].clamp(0.0, 1.0);
+                let sr = src[0].max(0.0).min(1.0);
+                let sg = src[1].max(0.0).min(1.0);
+                let sb = src[2].max(0.0).min(1.0);
+                let sa = src[3].max(0.0).min(1.0);
                 let dr = (prev & 0x3FF) as f32 * (1.0 / 1023.0);
                 let dg = ((prev >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let db = ((prev >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let da = (prev >> 30) as f32 * (1.0 / 3.0);
-                let ri = ((sr + dr).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let gi = ((sg + dg).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let bi = ((sb + db).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let ai = (((sa + da).clamp(0.0, 1.0) * 3.0 + 0.5) as u32) & 3;
+                let ri = ((sr + dr).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                let gi = ((sg + dg).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                let bi = ((sb + db).max(0.0).min(1.0) * 1023.0 + 0.5) as u32;
+                let ai = (((sa + da).max(0.0).min(1.0) * 3.0 + 0.5) as u32) & 3;
                 *dst_word = ri | (gi << 10) | (bi << 20) | (ai << 30);
                 return;
             }
@@ -580,8 +580,6 @@ fn rt_tile_msaa4_opaque_unorm8_simd<S: Simd, const IS_BGRA: bool>(
     soa: &[f32; 256],
     alpha_to_one: bool,
 ) {
-    let zero = S::f32s::splat(simd, 0.0);
-    let one = S::f32s::splat(simd, 1.0);
     let c255 = S::f32s::splat(simd, 255.0);
     let half = S::f32s::splat(simd, 0.5);
     let a_one = S::u32s::splat(simd, 255);
@@ -589,16 +587,16 @@ fn rt_tile_msaa4_opaque_unorm8_simd<S: Simd, const IS_BGRA: bool>(
     let mut lane = 0usize;
     let mut q = 0usize;
     while lane < 64 {
-        let r = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
-        let g = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
-        let b = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
+        let r = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
+        let g = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
+        let b = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
         let ri = S::i32s::truncate_from(r.mul_add(c255, half)).bitcast::<S::u32s>();
         let gi = S::i32s::truncate_from(g.mul_add(c255, half)).bitcast::<S::u32s>();
         let bi = S::i32s::truncate_from(b.mul_add(c255, half)).bitcast::<S::u32s>();
         let ai = if alpha_to_one {
             a_one
         } else {
-            let a = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
+            let a = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
             S::i32s::truncate_from(a.mul_add(c255, half)).bitcast::<S::u32s>()
         };
         let packed = pack_unorm8_vec::<S, IS_BGRA>(ri, gi, bi, ai);
@@ -619,8 +617,6 @@ fn rt_tile_msaa4_opaque_a2b10_simd<S: Simd>(
     soa: &[f32; 256],
     alpha_to_one: bool,
 ) {
-    let zero = S::f32s::splat(simd, 0.0);
-    let one = S::f32s::splat(simd, 1.0);
     let c1023 = S::f32s::splat(simd, 1023.0);
     let c3 = S::f32s::splat(simd, 3.0);
     let half = S::f32s::splat(simd, 0.5);
@@ -629,16 +625,16 @@ fn rt_tile_msaa4_opaque_a2b10_simd<S: Simd>(
     let mut lane = 0usize;
     let mut q = 0usize;
     while lane < 64 {
-        let r = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
-        let g = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
-        let b = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
+        let r = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
+        let g = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
+        let b = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
         let ri = S::i32s::truncate_from(r.mul_add(c1023, half)).bitcast::<S::u32s>();
         let gi = S::i32s::truncate_from(g.mul_add(c1023, half)).bitcast::<S::u32s>();
         let bi = S::i32s::truncate_from(b.mul_add(c1023, half)).bitcast::<S::u32s>();
         let ai = if alpha_to_one {
             a_one
         } else {
-            let a = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
+            let a = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
             S::i32s::truncate_from(a.mul_add(c3, half)).bitcast::<S::u32s>()
         };
         let packed = (ri | (gi << 10)) | ((bi << 20) | (ai << 30));
