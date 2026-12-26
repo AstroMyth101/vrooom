@@ -831,6 +831,7 @@ impl Default for SubpassState {
 #[derive(Clone, Default)]
 pub struct RenderPassState {
     pub attachment_count: usize,
+    pub attachment_formats: Vec<(sys::VkFormat, sys::VkSampleCountFlagBits)>,
     pub attachment_load_ops: Vec<sys::VkAttachmentLoadOp>,
     pub attachment_store_ops: Vec<sys::VkAttachmentStoreOp>,
     pub attachment_stencil_load_ops: Vec<sys::VkAttachmentLoadOp>,
@@ -938,6 +939,8 @@ pub struct RawStageDesc {
 #[derive(Clone)]
 pub struct GraphicsPipelineLibraryPart {
     pub flags: sys::VkGraphicsPipelineLibraryFlagsEXT,
+    /// Content key of this library, folded into the key of pipelines that link it.
+    pub cache_key: u64,
     pub binding_remap: Vec<(u32, u32, u32)>,
     // Pre-rasterization shaders subset
     pub vs: Option<Arc<CompiledVertexShader>>,
@@ -1015,6 +1018,7 @@ impl Default for GraphicsPipelineLibraryPart {
     fn default() -> Self {
         Self {
             flags: 0,
+            cache_key: 0,
             binding_remap: Vec::new(),
             vs: None,
             vs_raw: None,
