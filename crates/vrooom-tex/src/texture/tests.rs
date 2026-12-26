@@ -725,6 +725,57 @@ fn simd_r8_a8_a2b10_and_f16_wave_match_scalar() {
 
 
 #[test]
+fn integer_cube_gather_averages_texels_not_float_bit_patterns() {
+    // One texel per face, in +X, -X, +Y, -Y, +Z, -Z order.
+    let mut desc = Box::new(crate::DescriptorTable::default());
+    let mut gather = |format, mut faces: [u32; 6]| {
+        let img = &mut desc.images[0][0];
+        img.ptr = faces.as_mut_ptr().cast();
+        img.size = core::mem::size_of_val(&faces) as u64;
+        img.width = 1;
+        img.height = 1;
+        img.depth = 1;
+        img.format = format;
+        img.bpp = 4;
+        img.mip_count = 1;
+        img.mip_strides[0] = 4;
+        img.layer_count = 6;
+        img.layer_stride = 4;
+        img.view_type = VK_IMAGE_VIEW_TYPE_CUBE;
+
+        // Visit all four corners of +X without a major-axis tie.
+        let x = [1.0; 4];
+        let y = [0.75, 0.75, -0.75, -0.75];
+        let mut out = [0.0; 16];
+        out[..4].copy_from_slice(&[0.75, -0.75, 0.75, -0.75]);
+        vrooom_image_gather_quad(
+            &*desc,
+            0,
+            0,
+            x.as_ptr(),
+            y.as_ptr(),
+            core::ptr::null(),
+            SAMPLE_FLAG_DIM_CUBE,
+            out.as_mut_ptr(),
+        );
+        out.map(f32::to_bits)
+    };
+
+    // Adding three of these as floats would overflow. All taps must agree.
+    let equal = 0x7f7f_ffff;
+    assert_eq!(gather(VK_FORMAT_R32_UINT, [equal; 6]), [equal; 16]);
+
+    // The first lane sees +Z, +X, +Y, then their synthesized corner.
+    let signed = gather(VK_FORMAT_R32_SINT, [-9i32 as u32, 0, 3, 0, 0, 0]);
+    assert_eq!(
+        [signed[0], signed[4], signed[8], signed[12]],
+        [0, -9i32 as u32, 3, -2i32 as u32]
+    );
+    let unsigned = gather(VK_FORMAT_R32_UINT, [u32::MAX, 0, u32::MAX, 0, 0, 0]);
+    assert_eq!(unsigned[12], 0xaaaa_aaaa);
+}
+
+#[test]
 fn cube_edge_remap_symmetry_and_corners() {
     for size in [1i32, 4, 8] {
         for face in 0..6u32 {

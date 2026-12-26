@@ -1714,7 +1714,24 @@ pub extern "C" fn vrooom_image_gather_quad(
                         corner_idx = k;
                     }
                 }
-                if corner_idx < 4 {
+                if corner_idx < 4 && is_int && !is_dref {
+                    // Integer texels travel as raw bits in f32 lanes. Widen before
+                    // averaging the three incident faces (the missing tap is zero).
+                    let signed = vrooom_vk::formats::format_info(img.format).is_some_and(|info| {
+                        info.components[0].numeric == vrooom_vk::formats::NumericFormat::SInt
+                    });
+                    let sum: i64 = vals
+                        .iter()
+                        .map(|v| {
+                            if signed {
+                                i64::from(v.to_bits() as i32)
+                            } else {
+                                i64::from(v.to_bits())
+                            }
+                        })
+                        .sum();
+                    vals[corner_idx] = f32::from_bits((sum / 3) as u32);
+                } else if corner_idx < 4 {
                     let mut sum = 0.0f32;
                     for (k, &v) in vals.iter().enumerate() {
                         if k != corner_idx {
