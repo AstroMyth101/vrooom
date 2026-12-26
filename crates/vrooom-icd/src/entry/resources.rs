@@ -2880,6 +2880,7 @@ impl VrooomDriver {
         };
         let mut rp = RenderPassState {
             attachment_count: att_count,
+            attachment_formats: Vec::with_capacity(att_count),
             attachment_load_ops: vec![sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; att_count],
             attachment_store_ops: vec![sys::VK_ATTACHMENT_STORE_OP_STORE; att_count],
             attachment_stencil_load_ops: vec![sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; att_count],
@@ -2891,6 +2892,7 @@ impl VrooomDriver {
         };
         for i in 0..att_count {
             let att = &*info.pAttachments.add(i);
+            rp.attachment_formats.push((att.format, att.samples));
             rp.attachment_load_ops[i] = att.loadOp;
             rp.attachment_store_ops[i] = att.storeOp;
             rp.attachment_stencil_load_ops[i] = att.stencilLoadOp;
@@ -3001,6 +3003,7 @@ impl VrooomDriver {
         };
         let mut rp = RenderPassState {
             attachment_count: att_count,
+            attachment_formats: Vec::with_capacity(att_count),
             attachment_load_ops: vec![sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; att_count],
             attachment_store_ops: vec![sys::VK_ATTACHMENT_STORE_OP_STORE; att_count],
             attachment_stencil_load_ops: vec![sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; att_count],
@@ -3012,6 +3015,7 @@ impl VrooomDriver {
         };
         for i in 0..att_count {
             let att = &*info.pAttachments.add(i);
+            rp.attachment_formats.push((att.format, att.samples));
             rp.attachment_load_ops[i] = att.loadOp;
             rp.attachment_store_ops[i] = att.storeOp;
             rp.attachment_stencil_load_ops[i] = att.stencilLoadOp;
