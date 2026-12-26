@@ -63,6 +63,7 @@ impl CpTokenSink<'_> {
         eff_stencil_back: StencilFaceState,
         active_vps: &ActiveViewports,
         wave_width: u32,
+        is_line_draw: bool,
     ) -> usize {
         if (layer as usize) < layer_slots.len() {
             let cached = layer_slots[layer as usize];
@@ -91,11 +92,6 @@ impl CpTokenSink<'_> {
             let cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);
             (0..cnt).any(|i| locs[i] != i as u32)
         });
-        let is_line_draw = pipe.polygon_mode == sys::VK_POLYGON_MODE_LINE
-            || pipe
-                .gs
-                .as_ref()
-                .is_some_and(|g| matches!(g.output_topology, GeomOutputTopology::LineStrip));
         let dm = pipe.dynamic_state_mask;
         let eff_stipple_enable = is_line_draw
             && if (dm & DYN_LINE_STIPPLE_ENABLE_EXT) != 0 {
@@ -329,6 +325,8 @@ impl CpTokenSink<'_> {
         let mut cv = ClipVertex {
             pos: v.pos,
             point_size: v.point_size,
+            viewport_index: v.viewport_index,
+            layer: v.layer,
             ..ClipVertex::default()
         };
         if active_varyings > 0 {
@@ -690,6 +688,8 @@ impl CpTokenSink<'_> {
         stats_on: bool,
     ) {
         let fb_layers = self.state.active_fb_layers.max(1);
+        let is_line_draw = pipe.polygon_mode == sys::VK_POLYGON_MODE_LINE
+            || matches!(gs.output_topology, GeomOutputTopology::LineStrip);
         let invocations = gs.invocations.max(1);
         let mut gs_ctx = GeometryWaveContext::default();
         gs_ctx.in_verts = prim_verts.as_ptr();
@@ -782,6 +782,7 @@ impl CpTokenSink<'_> {
                                     eff_stencil_back,
                                     active_vps,
                                     wave_width,
+                                    is_line_draw,
                                 );
                                 let cv = Self::gs_out_to_clip_vertex(
                                     v,
@@ -859,6 +860,7 @@ impl CpTokenSink<'_> {
                                         eff_stencil_back,
                                         active_vps,
                                         wave_width,
+                                        is_line_draw,
                                     );
                                     let mut la = Self::gs_out_to_clip_vertex(
                                         p0,
@@ -985,6 +987,7 @@ impl CpTokenSink<'_> {
                                         eff_stencil_back,
                                         active_vps,
                                         wave_width,
+                                        is_line_draw,
                                     );
                                     let tv0 = Self::gs_out_to_clip_vertex(
                                         a,
@@ -1672,6 +1675,7 @@ impl CpTokenSink<'_> {
                     self.state.vs_scratch.vertex_indices.0[lane] = vidx as i32;
                     self.state.vs_scratch.fetch_indices[lane] = vidx;
                     self.state.vs_scratch.out_point_size.0[lane] = 1.0;
+                    self.state.vs_scratch.out_layer.0[lane] = 0;
                 }
 
                 let t_vs = if stats_on { Some(Instant::now()) } else { None };
@@ -1735,6 +1739,11 @@ impl CpTokenSink<'_> {
                             self.state.vs_scratch.out_pos.0[192 + lane],
                         ],
                         point_size: self.state.vs_scratch.out_point_size.0[lane],
+                        layer: if pipe.vs.writes_layer {
+                            self.state.vs_scratch.out_layer.0[lane]
+                        } else {
+                            0
+                        },
                         ..GsInVertex::default()
                     };
                     for c in 0..vs_to_gs_varyings {
@@ -1909,7 +1918,6 @@ impl CpTokenSink<'_> {
         verts: &[&ClipVertex],
         prim_id: u32,
     ) {
-        let view_idx = self.state.current_view_index;
         self.record_xfb_primitive(layout, stream, verts.len(), |vi, src| {
             let v = verts[vi];
             match src {
@@ -1921,7 +1929,7 @@ impl CpTokenSink<'_> {
                 XfbSource::ClipDistance(c) => v.clip_dist[c as usize].to_bits(),
                 XfbSource::CullDistance(c) => v.cull_dist[c as usize].to_bits(),
                 XfbSource::PrimitiveId => prim_id,
-                XfbSource::Layer => view_idx,
+                XfbSource::Layer => v.layer,
                 XfbSource::ViewportIndex => v.viewport_index,
             }
         });

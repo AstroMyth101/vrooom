@@ -169,6 +169,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_KHR_multiview",
     "VK_KHR_device_address_commands",
     "VK_EXT_transform_feedback",
+    "VK_EXT_shader_viewport_index_layer",
     "VK_EXT_descriptor_indexing",
     "VK_KHR_deferred_host_operations",
     "VK_KHR_acceleration_structure",
@@ -270,7 +271,6 @@ static void clamp_features_pnext(void* pNext) {
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
                 VkPhysicalDeviceVulkan12Features* f = (VkPhysicalDeviceVulkan12Features*)s;
                 f->samplerFilterMinmax = VK_FALSE;
-                f->shaderOutputLayer = VK_FALSE;
                 f->bufferDeviceAddressCaptureReplay = VK_FALSE;
                 f->bufferDeviceAddressMultiDevice = VK_FALSE;
                 break;
